@@ -3,7 +3,7 @@ import { Tailcove } from '../src/client.js';
 import { Masker, isSecretKey, maskText } from '../src/mask.js';
 import { TailcoveTransport } from '../src/winston.js';
 import tailcoveTransport from '../src/pino.js';
-import type { LogLine } from '../src/types.js';
+import type { BeforeSend, LogLine } from '../src/types.js';
 import { flushMicrotasks, linesFromCall, stubFetchOk } from './helpers.js';
 
 function client(
@@ -29,6 +29,66 @@ async function sent(
         : (linesFromCall(fetchMock) as LogLine[]);
 }
 
+const SECRET_VECTORS: Array<[string, string]> = [
+    [
+        'GET /reset?email=a&token=abc123&x=1',
+        'GET /reset?email=a&token=[redacted]&x=1',
+    ],
+    [
+        'level=info db_password=hunter2 user=ada',
+        'level=info db_password=[redacted] user=ada',
+    ],
+    [
+        '{"user":"ada","password":"hunter 2","ok":true}',
+        '{"user":"ada","password":"[redacted]","ok":true}',
+    ],
+    ['{"api_key": 12345, "n": 1}', '{"api_key": [redacted], "n": 1}'],
+    ['{"secret":"a\\"b","n":1}', '{"secret":"[redacted]","n":1}'],
+    ['Authorization: Bearer abc.def', 'Authorization: [redacted]'],
+    ['Cookie: session=abc; theme=dark', 'Cookie: [redacted]; theme=dark'],
+    ['X-Api-Key: k_123', 'X-Api-Key: [redacted]'],
+    [
+        'AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG',
+        'AWS_SECRET_ACCESS_KEY=[redacted]',
+    ],
+    ['password: too short', 'password: too short'],
+    ['max_tokens=300 token_count=12', 'max_tokens=300 token_count=12'],
+    ['notpassword=1 xpassword', 'notpassword=[redacted] xpassword'],
+];
+
+const KEY_VECTORS: Array<[string, string]> = [
+    [
+        'jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.c2lnbmF0dXJl.',
+        'jwt [key].',
+    ],
+    ['eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NSJ9.', '[key]'],
+    ['key AKIAIOSFODNN7EXAMPLE used', 'key [key] used'],
+    [
+        'sk_live_51Hx2abcDEF123ghiJKL and whsec_abcdefghij1234567890XYZ',
+        '[key] and [key]',
+    ],
+    ['ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789', '[key]'],
+    [
+        'github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ',
+        '[key]',
+    ],
+    ['xoxb-1234567890-abcdefghij', '[key]'],
+    ['AIzaSyA1234567890abcdefghijklmnopqrstuv', '[key]'],
+    [
+        'k=-----BEGIN RSA PRIVATE KEY-----\nMIIEow\nIBAAK\n-----END RSA PRIVATE KEY----- done',
+        'k=[key] done',
+    ],
+    [
+        '-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----',
+        '-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----',
+    ],
+    ['pk_live_51Hx2abcDEF123ghiJKL', 'pk_live_51Hx2abcDEF123ghiJKL'],
+    [
+        'eyJ is not a token, AKIA too short, sk_live_x',
+        'eyJ is not a token, AKIA too short, sk_live_x',
+    ],
+];
+
 describe('isSecretKey', () => {
     it.each([
         'DB_PASSWORD',
@@ -53,6 +113,8 @@ describe('isSecretKey', () => {
         'secretary',
         'tokens',
         'has_password_reset',
+        'session_id',
+        'sessionId',
         '',
     ])('%j is not secret', (key) => {
         expect(isSecretKey(key)).toBe(false);
@@ -73,32 +135,7 @@ describe('isSecretKey', () => {
 });
 
 describe('maskText: secrets', () => {
-    it.each([
-        [
-            'GET /reset?email=a&token=abc123&x=1',
-            'GET /reset?email=a&token=[redacted]&x=1',
-        ],
-        [
-            'level=info db_password=hunter2 user=ada',
-            'level=info db_password=[redacted] user=ada',
-        ],
-        [
-            '{"user":"ada","password":"hunter 2","ok":true}',
-            '{"user":"ada","password":"[redacted]","ok":true}',
-        ],
-        ['{"api_key": 12345, "n": 1}', '{"api_key": [redacted], "n": 1}'],
-        ['{"secret":"a\\"b","n":1}', '{"secret":"[redacted]","n":1}'],
-        ['Authorization: Bearer abc.def', 'Authorization: [redacted]'],
-        ['Cookie: session=abc; theme=dark', 'Cookie: [redacted]; theme=dark'],
-        ['X-Api-Key: k_123', 'X-Api-Key: [redacted]'],
-        [
-            'AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG',
-            'AWS_SECRET_ACCESS_KEY=[redacted]',
-        ],
-        ['password: too short', 'password: too short'],
-        ['max_tokens=300 token_count=12', 'max_tokens=300 token_count=12'],
-        ['notpassword=1 xpassword', 'notpassword=[redacted] xpassword'],
-    ])('%j', (input, expected) => {
+    it.each(SECRET_VECTORS)('%j', (input, expected) => {
         expect(maskText(input)).toBe(expected);
     });
 
@@ -112,6 +149,23 @@ describe('maskText: secrets', () => {
         expect(masked).toBe('password=[redacted]' + 'x'.repeat(88));
     });
 
+    it.each([
+        'GET /reset?token=[redacted]&x=1',
+        'api_key=[key] next',
+        '{"password":"[redacted]","token": [key]}',
+    ])('leaves an already-masked value as it is: %j', (input) => {
+        expect(maskText(input)).toBe(input);
+    });
+
+    it.each([...SECRET_VECTORS, ...KEY_VECTORS])(
+        'masking twice changes nothing: %j',
+        (input) => {
+            const once = maskText(input);
+
+            expect(maskText(once)).toBe(once);
+        },
+    );
+
     it('returns the same string when nothing matches', () => {
         const line = 'GET /health 200 3ms';
 
@@ -120,38 +174,7 @@ describe('maskText: secrets', () => {
 });
 
 describe('maskText: keys', () => {
-    it.each([
-        [
-            'jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.c2lnbmF0dXJl.',
-            'jwt [key].',
-        ],
-        ['eyJhbGciOiJub25lIn0.eyJzdWIiOiIxMjM0NSJ9.', '[key]'],
-        ['key AKIAIOSFODNN7EXAMPLE used', 'key [key] used'],
-        [
-            'sk_live_51Hx2abcDEF123ghiJKL and whsec_abcdefghij1234567890XYZ',
-            '[key] and [key]',
-        ],
-        ['ghp_aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789', '[key]'],
-        [
-            'github_pat_11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyzABCDEFGHIJ',
-            '[key]',
-        ],
-        ['xoxb-1234567890-abcdefghij', '[key]'],
-        ['AIzaSyA1234567890abcdefghijklmnopqrstuv', '[key]'],
-        [
-            'k=-----BEGIN RSA PRIVATE KEY-----\nMIIEow\nIBAAK\n-----END RSA PRIVATE KEY----- done',
-            'k=[key] done',
-        ],
-        [
-            '-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----',
-            '-----BEGIN PUBLIC KEY-----\nMIIB\n-----END PUBLIC KEY-----',
-        ],
-        ['pk_live_51Hx2abcDEF123ghiJKL', 'pk_live_51Hx2abcDEF123ghiJKL'],
-        [
-            'eyJ is not a token, AKIA too short, sk_live_x',
-            'eyJ is not a token, AKIA too short, sk_live_x',
-        ],
-    ])('%j', (input, expected) => {
+    it.each(KEY_VECTORS)('%j', (input, expected) => {
         expect(maskText(input)).toBe(expected);
     });
 
@@ -200,6 +223,14 @@ describe('context masking', () => {
         expect(masker.context(context())).toEqual(expected);
     });
 
+    it('masking the context vector twice changes nothing', () => {
+        const masker = new Masker();
+        const once = masker.context(context());
+
+        expect(masker.context(once)).toEqual(once);
+        expect(masker.text(masker.text(message))).toBe(masker.text(message));
+    });
+
     it('masks it end to end through the client, without touching the caller object', async () => {
         const fetchMock = stubFetchOk();
         const tailcove = client();
@@ -228,6 +259,19 @@ describe('context masking', () => {
             service: 'api',
             db_password: '[redacted]',
         });
+    });
+
+    it('does not walk the client own fields, only what the app passes in', async () => {
+        const fetchMock = stubFetchOk();
+        const tailcove = client();
+
+        tailcove.info('hello', { session_id: 'visit-1', env: 'token=abc' });
+        const [line] = await sent(fetchMock, tailcove);
+
+        expect(line.context.session_id).toBe('visit-1');
+        expect(line.context.env).toBe('token=[redacted]');
+        expect(line.context.hostname).toEqual(expect.any(String));
+        expect(line.context.pid).toBe(process.pid);
     });
 
     it('walks lists, masking their strings but not reading indexes as keys', () => {
@@ -417,6 +461,30 @@ describe('beforeSend', () => {
         expect(line.context).not.toHaveProperty('extra');
         expect(onError).toHaveBeenCalledWith(failure);
     });
+
+    it.each([
+        ['a missing return', () => undefined],
+        ['a string', () => 'nope'],
+        ['a number', () => 42],
+        ['an object that is not a line', () => ({ message: 1 })],
+    ])(
+        'returning %s is a hook error: the masked line is sent and onError hears about it',
+        async (_name, hook) => {
+            const fetchMock = stubFetchOk();
+            const onError = vi.fn();
+            const tailcove = client({
+                onError,
+                beforeSend: hook as unknown as BeforeSend,
+            });
+
+            tailcove.info('password=hunter2');
+            const [line] = await sent(fetchMock, tailcove);
+
+            expect(line.message).toBe('password=[redacted]');
+            expect(onError).toHaveBeenCalledTimes(1);
+            expect(onError.mock.calls[0][0]).toBeInstanceOf(TypeError);
+        },
+    );
 
     it('still runs when masking is off', async () => {
         const fetchMock = stubFetchOk();

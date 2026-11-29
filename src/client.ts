@@ -16,6 +16,17 @@ const DEFAULT_BATCH_SIZE = 50;
 const DEFAULT_BATCH_INTERVAL_MS = 2000;
 const DEFAULT_TIMEOUT_MS = 2000;
 
+function isLogLine(value: unknown): value is LogLine {
+    return (
+        typeof value === 'object' &&
+        value !== null &&
+        !Array.isArray(value) &&
+        typeof (value as { message?: unknown }).message === 'string' &&
+        typeof (value as { context?: unknown }).context === 'object' &&
+        (value as { context?: unknown }).context !== null
+    );
+}
+
 /**
  * Batches log lines in memory and ships them as NDJSON to a Tailcove
  * source's ingest endpoint — up to `batchSize` lines or `batchIntervalMs`,
@@ -79,11 +90,7 @@ export class Tailcove {
             const line = this.prepare({
                 message,
                 level: normalizeLevel(level),
-                context: {
-                    ...this.staticContext,
-                    ...this.globalContext,
-                    ...context,
-                },
+                context: { ...this.globalContext, ...context },
                 host: this.staticContext.hostname as string,
                 ts: new Date().toISOString(),
             });
@@ -167,6 +174,8 @@ export class Tailcove {
 
     /** Masks the line, then hands it to `beforeSend`. Returns `null` when the hook drops it. */
     private prepare(line: LogLine): LogLine | null {
+        let maskingFailed = false;
+
         if (this.masker) {
             try {
                 if (typeof line.message === 'string') {
@@ -178,15 +187,21 @@ export class Tailcove {
                 // Better a line with nothing in it than one with a secret in it.
                 line.message = MASKING_FAILED;
                 line.context = {};
+                maskingFailed = true;
                 this.handleError(error);
             }
+        }
+
+        // The client's own fields go underneath and are not walked: only what the app passes in is masked.
+        if (!maskingFailed) {
+            line.context = { ...this.staticContext, ...line.context };
         }
 
         if (!this.beforeSend) {
             return line;
         }
 
-        let result: LogLine | null | undefined;
+        let result: unknown;
 
         try {
             // A copy, so a hook that changes the line and then throws can't leave it half-changed.
@@ -197,7 +212,23 @@ export class Tailcove {
             return line;
         }
 
-        return typeof result === 'object' && result !== null ? result : null;
+        if (result === null) {
+            return null;
+        }
+
+        if (!isLogLine(result)) {
+            // A missing return or a wrong type is a bug in the hook, not a request to drop the line.
+            this.handleError(
+                new TypeError(
+                    'beforeSend must return the line or null, got ' +
+                        (result === undefined ? 'undefined' : typeof result),
+                ),
+            );
+
+            return line;
+        }
+
+        return result;
     }
 
     private scheduleFlush(): void {

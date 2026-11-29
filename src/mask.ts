@@ -30,7 +30,7 @@ const MAX_PEM = 16_384;
 const MAX_DEPTH = 32;
 const CACHE_LIMIT = 2048;
 
-/** Names (lower case, without `-`, `_`, `.` and spaces) that hold a secret whole. */
+/** Names (lower case, without `-`, `_`, `.` and spaces) that hold a secret whole. Not `session_id`: it groups a visit, it opens nothing. */
 const SECRET_KEYS = new Set([
     'pwd',
     'pass',
@@ -39,7 +39,6 @@ const SECRET_KEYS = new Set([
     'cookies',
     'setcookie',
     'jwt',
-    'sessionid',
     'credentials',
     'credential',
     'dsn',
@@ -456,6 +455,20 @@ function maskSecrets(text: string, extra: ReadonlySet<string>): string {
         }
 
         const valueStart = quote === null ? j : j + 1;
+
+        // Already masked (by an earlier pass or by the app): left as it is, so masking twice changes nothing.
+        const placeholder = text.startsWith(REDACTED, valueStart)
+            ? REDACTED
+            : text.startsWith(KEY_PLACEHOLDER, valueStart)
+              ? KEY_PLACEHOLDER
+              : null;
+
+        if (placeholder !== null) {
+            i = Math.max(i, valueStart + placeholder.length);
+
+            continue;
+        }
+
         let valueEnd = valueStart;
 
         if (quote !== null) {

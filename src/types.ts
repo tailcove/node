@@ -59,10 +59,11 @@ export interface TailcoveOptions {
     secretKeys?: string[];
     /**
      * Called with each line after masking, right before it's queued. Return the line (changed or not) to send it,
-     * or `null` to drop it. If it throws, the error goes to `onError` and the masked line is sent as it was.
+     * or `null` to drop it. If it throws or returns anything else (a missing `return` included), the error goes to
+     * `onError` and the masked line is sent as it was.
      */
     beforeSend?: BeforeSend;
 }
 
 /** See `TailcoveOptions.beforeSend`. */
-export type BeforeSend = (line: LogLine) => LogLine | null | undefined;
+export type BeforeSend = (line: LogLine) => LogLine | null;

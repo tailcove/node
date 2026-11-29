@@ -89,7 +89,7 @@ const tailcove = new Tailcove({
 });
 ```
 
-If `beforeSend` throws, the error goes to `onError` and the masked line is sent as it was, so a bug in the hook can't lose logs or break your app. Masking is cheap: a line with nothing that looks like a secret is checked and passed through as it is. Set `maskSecrets: false` only if you mask everything yourself.
+Only `null` drops a line. If `beforeSend` throws, or returns anything else (forgetting the `return` included), the error goes to `onError` and the masked line is sent as it was, so a bug in the hook can't lose logs or break your app. Masking is cheap: a line with nothing that looks like a secret is checked and passed through as it is. Set `maskSecrets: false` only if you mask everything yourself.
 
 With pino, `maskSecrets` and `secretKeys` work in the transport options. `beforeSend` doesn't: pino runs the transport in a worker thread, and a function can't be passed to it.
 
