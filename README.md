@@ -57,6 +57,41 @@ Level helpers are `debug`, `info`, `notice`, `warning`, `error`, `critical`, `al
 | `enabled` | `true` | Set `false` to turn the client off. Nothing is buffered or sent. |
 | `onError` | — | Called with the error when a batch fails to send. Without it, failures are dropped silently. |
 | `flushOnShutdown` | `true` | Flush automatically on `beforeExit` and `SIGTERM`. Set `false` to handle shutdown yourself. |
+| `maskSecrets` | `true` | Mask passwords, tokens and keys before a line leaves your process. See [Secret masking](#secret-masking). |
+| `secretKeys` | `[]` | Extra key names to mask, on top of the built-in ones, for example `['customer_ssn']`. |
+| `beforeSend` | — | Called with each line after masking. Return the line (changed or not) to send it, or `null` to drop it. |
+
+## Secret masking
+
+The client masks secrets in the message and the context before a line is queued, so they never cross the network. It uses the same rules as the Tailcove server.
+
+- A context field whose name looks like a secret (`password`, `db_password`, `apiKey`, `x-api-key`, `client_secret`, `csrf_token`, `Authorization`, `cookies` and so on) has its whole value replaced with `[redacted]`. `true`, `false` and `null` are left alone, so `has_password: true` still reads fine.
+- In text, the value after a secret name becomes `[redacted]`: `password=hunter2`, `?token=abc`, `"api_key": "..."` and `Authorization: Bearer ...`. Prose like `password: too short` stays as it is.
+- Credentials with a known shape become `[key]` wherever they appear: JWTs, AWS access key ids, Stripe secret and webhook keys, GitHub and Slack tokens, Google API keys and `PRIVATE KEY` blocks.
+
+Names that only look similar, like `max_tokens` or `password_changed_at`, aren't touched. Your own objects are never changed; the client masks a copy.
+
+If you log a field we don't know about, add its name to `secretKeys`. Names are compared without case, `-`, `_`, `.` or spaces, so `customer_ssn` also covers `customerSsn` and `Customer-SSN`.
+
+Use `beforeSend` for anything else. It runs after masking, on every line:
+
+```ts
+const tailcove = new Tailcove({
+    token: process.env.TAILCOVE_TOKEN!,
+    secretKeys: ['customer_ssn'],
+    beforeSend: (line) => {
+        if (line.message.startsWith('GET /health')) {
+            return null; // don't send health checks
+        }
+
+        return { ...line, context: { ...line.context, region: 'eu-west-1' } };
+    },
+});
+```
+
+Only `null` drops a line. If `beforeSend` throws, or returns anything else (forgetting the `return` included), the error goes to `onError` and the masked line is sent as it was, so a bug in the hook can't lose logs or break your app. Masking is cheap: a line with nothing that looks like a secret is checked and passed through as it is. Set `maskSecrets: false` only if you mask everything yourself.
+
+With pino, `maskSecrets` and `secretKeys` work in the transport options. `beforeSend` doesn't: pino runs the transport in a worker thread, and a function can't be passed to it.
 
 ## What gets added automatically
 
